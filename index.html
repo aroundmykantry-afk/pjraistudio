@@ -1,0 +1,1531 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>AI Image Workflow Navigator (Dark Mode)</title>
+    <!-- Load Tailwind CSS --><script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        /* Custom styles for the dark theme */
+        body {
+            font-family: 'Inter', sans-serif;
+            /* Padding for the body to prevent content from hiding behind the fixed bottom bar */
+            padding-bottom: 5rem; 
+        }
+        /* Custom scrollbar for aesthetics in dark mode (optional but nice) */
+        ::-webkit-scrollbar {
+            width: 8px;
+        }
+        ::-webkit-scrollbar-track {
+            background: #1f2937; /* Gray-800 */
+        }
+        ::-webkit-scrollbar-thumb {
+            background: #4b5563; /* Gray-600 */
+            border-radius: 4px;
+        }
+        ::-webkit-scrollbar-thumb:hover {
+            background: #6b7280; /* Gray-500 */
+        }
+        /* Style for chat messages */
+        .user-message {
+            background-color: #4f46e5; /* primary - Indigo */
+            color: #ffffff;
+            align-self: flex-end;
+        }
+        .ai-message {
+            background-color: #374151; /* Gray-700 */
+            color: #f3f4f6;
+            align-self: flex-start;
+        }
+        /* Ensure the main content container respects the bottom nav height */
+        #workflow-container {
+            padding-bottom: 2rem; /* Ensure content above the bottom nav */
+        }
+    </style>
+    <script>
+        // Set up Tailwind configuration for custom colors and fonts
+        tailwind.config = {
+            theme: {
+                extend: {
+                    colors: {
+                        'primary': '#4f46e5', // Indigo-600 (Used for active states)
+                        'secondary': '#1f2937', // Gray-800
+                        'background': '#111827', // Gray-900
+                        'text-color': '#f3f4f6', // Gray-100 (Used for white/light text)
+                    },
+                    fontFamily: {
+                        sans: ['Inter', 'sans-serif'],
+                    },
+                }
+            }
+        }
+
+        // --- Core Application Logic & API Setup ---
+
+        const apiKey = "";
+        // Use gemini-2.5-flash-preview-09-2025 for multimodal (image + text) tasks AND text-only chat with grounding
+        const promptApiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${apiKey}`;
+        // Use gemini-2.5-flash-image-preview for image to image generation (multimodal output)
+        const imageToImageApiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-image-preview:generateContent?key=${apiKey}`;
+        // Use imagen-3.0-generate-002 for text to image generation
+        const imageApiUrl = `https://generativelanguage.googleapis.com/v1beta/models/imagen-3.0-generate-002:predict?key=${apiKey}`;
+        
+        // Global state map for view IDs (6 total now)
+        const VIEW_IDS = {
+            'Ask Anything': 'ask-anything-view',
+            'AI Headshot Generator': 'headshot-generator-view', // ADDED
+            'Image Prompt Generator': 'prompt-generator-view',
+            'Text to Image': 'text-to-photo-view', 
+            'Image To Image': 'image-to-image-view',
+            'Welcome': 'welcome-view' // Represents the home screen
+        };
+
+        let currentImageBase64 = null; // For Image Prompt Generator
+        let currentImageMimeType = null; // For Image Prompt Generator
+
+        let currentI2iBase64 = null; // For Image To Image
+        let currentI2iMimeType = null; // For Image To Image
+        
+        let currentFaceBase64 = null; // For Face Reference
+        let currentFaceMimeType = null; // For Face Reference
+
+        let currentHeadshotBase64 = null; // For Headshot Generator
+        let currentHeadshotMimeType = null; // For Headshot Generator
+
+
+        // Helper for showing messages (replacing alert())
+        function showMessage(text, isError = false) {
+            const messageBox = document.getElementById('message-box');
+            const messageText = document.getElementById('message-text');
+            
+            messageBox.classList.remove('bg-green-600', 'bg-red-600');
+            messageBox.classList.add(isError ? 'bg-red-600' : 'bg-green-600');
+            
+            messageText.textContent = text;
+            messageBox.classList.remove('hidden');
+            
+            setTimeout(() => {
+                messageBox.classList.add('hidden');
+            }, 3000);
+        }
+
+        function hideMessageBox() {
+            document.getElementById('message-box').classList.add('hidden');
+        }
+
+        // Helper for exponential backoff (for reliable API calls)
+        async function exponentialBackoffFetch(url, options, maxRetries = 5, delay = 1000) {
+            for (let i = 0; i < maxRetries; i++) {
+                try {
+                    const response = await fetch(url, options);
+                    if (response.ok) {
+                        return response;
+                    } else if (response.status === 429 || response.status >= 500) {
+                        await new Promise(resolve => setTimeout(resolve, delay * (2 ** i)));
+                        continue;
+                    } else {
+                        throw new Error(`API Error: ${response.statusText}`);
+                    }
+                } catch (error) {
+                    if (i === maxRetries - 1) throw error;
+                    await new Promise(resolve => setTimeout(resolve, delay * (2 ** i)));
+                }
+            }
+        }
+
+        // Reads a file object and returns a promise that resolves with the Base64 data
+        function fileToBase64(file) {
+            return new Promise((resolve, reject) => {
+                const reader = new FileReader();
+                reader.readAsDataURL(file);
+                reader.onload = () => resolve(reader.result);
+                reader.onerror = error => reject(error);
+            });
+        }
+
+        // --- Download Handlers ---
+        function triggerDownload(dataUrl, filename) {
+            const a = document.createElement('a');
+            a.href = dataUrl;
+            a.download = filename;
+            document.body.appendChild(a);
+            a.click();
+            document.body.removeChild(a);
+            showMessage(`Downloading ${filename}...`);
+        }
+
+        function downloadGeneratedImage() {
+            const imgElement = document.querySelector('#generated-image-container img');
+            if (imgElement && imgElement.src) {
+                triggerDownload(imgElement.src, 'text_to_image_output.png');
+            } else {
+                showMessage('No generated image available to download.', true);
+            }
+        }
+
+        function downloadModifiedImage() {
+            const imgElement = document.querySelector('#i2i-generated-image-container img');
+            if (imgElement && imgElement.src) {
+                triggerDownload(imgElement.src, 'image_to_image_output.png');
+            } else {
+                showMessage('No modified image available to download.', true);
+            }
+        }
+        
+        function downloadHeadshotImage() {
+            const imgElement = document.querySelector('#headshot-generated-image-container img');
+            if (imgElement && imgElement.src) {
+                triggerDownload(imgElement.src, 'ai_headshot_output.png');
+            } else {
+                showMessage('No generated headshot available to download.', true);
+            }
+        }
+
+
+        // --- Image Prompt Generator (Multimodal Analysis) Handlers ---
+
+        async function handleImageUpload(event) {
+            const file = event.target.files[0];
+            const previewContainer = document.getElementById('image-preview-container');
+            const placeholder = document.getElementById('image-upload-placeholder');
+            const previewImage = document.getElementById('image-preview');
+
+            if (file && file.type.startsWith('image/')) {
+                currentImageMimeType = file.type;
+                try {
+                    const base64Url = await fileToBase64(file);
+                    currentImageBase64 = base64Url.split(',')[1];
+                    
+                    previewImage.src = base64Url;
+                    previewContainer.classList.remove('hidden');
+                    placeholder.classList.add('hidden');
+                    showMessage(`Image uploaded successfully: ${file.name}`);
+                } catch (error) {
+                    console.error('File reading failed:', error);
+                    showMessage('Could not read image file.', true);
+                    resetImageUpload();
+                }
+            } else {
+                if (file) {
+                    showMessage('Please upload a valid image file (JPEG, PNG).', true);
+                }
+                resetImageUpload();
+            }
+        }
+
+        function resetImageUpload() {
+            currentImageBase64 = null;
+            currentImageMimeType = null;
+            document.getElementById('image-upload-input').value = '';
+            document.getElementById('image-preview-container').classList.add('hidden');
+            document.getElementById('image-upload-placeholder').classList.remove('hidden');
+            document.getElementById('image-preview').src = '';
+            showMessage('Analysis image removed.', true); 
+        }
+        
+        // Simple function to handle navigation and update the page state
+        function setActiveWorkflow(workflowName) {
+            // 1. Reset all nav items and buttons
+            document.querySelectorAll('.nav-item').forEach(item => {
+                item.classList.remove('bg-primary', 'text-text-color', 'font-semibold');
+                item.classList.add('text-gray-400', 'hover:text-text-color');
+            });
+            document.querySelectorAll('.main-button').forEach(button => {
+                button.classList.remove('ring-4', 'ring-primary/50');
+            });
+
+            // 2. Set active state for nav/button (if it exists)
+            let navId;
+            
+            if (workflowName === 'Welcome') {
+                navId = 'nav-home'; // Special case for home button
+            } else {
+                // Find ID based on the workflow name (Text to Image -> nav-text-to-photo)
+                navId = `nav-${workflowName.toLowerCase().replace(/\s+/g, '-')}`; 
+            }
+            
+            const btnId = `btn-${workflowName.toLowerCase().replace(/\s+/g, '-')}`;
+
+            const navItem = document.getElementById(navId);
+            if (navItem) {
+                navItem.classList.add('bg-primary', 'text-text-color', 'font-semibold');
+                navItem.classList.remove('text-gray-400', 'hover:text-text-color');
+            }
+            const mainButton = document.getElementById(btnId);
+            if (mainButton) {
+                mainButton.classList.add('ring-4', 'ring-primary/50');
+            }
+            
+            // 3. Handle view switching
+            Object.values(VIEW_IDS).forEach(id => {
+                document.getElementById(id).classList.add('hidden');
+            });
+            
+            const viewId = VIEW_IDS[workflowName] || VIEW_IDS['Welcome'];
+            document.getElementById(viewId).classList.remove('hidden');
+
+            // 4. Display a success message box
+            if (workflowName !== 'Welcome') {
+                showMessage(`Workflow "${workflowName}" is now active.`);
+            } else {
+                showMessage(`Welcome to PJR Info Tek AI Creation Studio!`);
+            }
+        }
+
+        // --- Prompt Generation Logic (Multimodal) ---
+
+        function showPromptLoading(isLoading) {
+            document.getElementById('loading-indicator').classList.toggle('hidden', !isLoading);
+            document.getElementById('generate-prompt-button').disabled = isLoading;
+            document.getElementById('generate-prompt-button').classList.toggle('opacity-50', isLoading);
+            document.getElementById('generate-prompt-button').classList.toggle('cursor-not-allowed', isLoading);
+        }
+
+        async function generateRefinedPrompt() {
+            const descriptionOutput = document.getElementById('image-description-output');
+            const promptOutput = document.getElementById('refined-prompt-output');
+            
+            const isImageUploaded = currentImageBase64 !== null;
+
+            if (!isImageUploaded) { // Image is now mandatory for this workflow.
+                showMessage('Please upload an image to analyze and generate a prompt.', true);
+                return;
+            }
+
+            descriptionOutput.textContent = 'Analyzing image...';
+            promptOutput.textContent = 'Generating refined prompt...';
+            showPromptLoading(true);
+            
+            // 1. Define the system instruction and JSON schema
+            const systemPrompt = `You are a world-class AI prompt engineer specializing in generative art. Your task is to analyze the uploaded image and provide two items: 
+1. A brief, accurate description of the image content.
+2. A detailed, high-quality image generation prompt based on the image's content and style, suitable for a text-to-image model.
+
+RULES for the refined prompt:
+- The refined prompt MUST be a single, descriptive paragraph.
+- Include specific style (e.g., cinematic, cyberpunk, oil painting, anime) derived from the image.
+- Include technical details (e.g., volumetric lighting, 8k, cinematic angle, unreal engine) derived from the image.
+- Do NOT use headings, bullet points, or lists.
+- Do NOT use the word "Gemini" or "AI" in the final prompt.`;
+
+            const responseSchema = {
+                type: "OBJECT",
+                properties: {
+                    "description": { "type": "STRING", "description": "A concise description of the uploaded image's primary subject and style." },
+                    "refinedPrompt": { "type": "STRING", "description": "The detailed, high-quality image generation prompt based on the content and modification text." }
+                },
+                "propertyOrdering": ["description", "refinedPrompt"]
+            };
+
+            // 2. Construct the contents payload (Strictly multimodal)
+            const contents = [];
+            // Simplified user text: just ask for analysis and prompt generation.
+            const userText = `Analyze this image in detail. Based on its content and style, generate a concise description and a detailed, high-quality image generation prompt.`;
+
+            // Add the image data (mandatory)
+            contents.push({
+                inlineData: {
+                    mimeType: currentImageMimeType,
+                    data: currentImageBase64
+                }
+            });
+            // Add the user's instruction text
+            contents.push({ text: userText });
+
+            // 3. Construct the full API payload
+            const payload = {
+                contents: [{ parts: contents }],
+                systemInstruction: { parts: [{ text: systemPrompt }] },
+                generationConfig: {
+                    responseMimeType: "application/json",
+                    responseSchema: responseSchema
+                }
+            };
+
+            try {
+                const response = await exponentialBackoffFetch(promptApiUrl, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(payload)
+                });
+
+                if (!response.ok) {
+                    throw new Error(`HTTP error! status: ${response.status}`);
+                }
+
+                const result = await response.json();
+                const jsonText = result.candidates?.[0]?.content?.parts?.[0]?.text;
+                
+                if (!jsonText) {
+                    throw new Error('Received empty response from the model.');
+                }
+                
+                const parsedJson = JSON.parse(jsonText);
+                
+                descriptionOutput.textContent = parsedJson.description || 'Description not provided by model.';
+                promptOutput.textContent = parsedJson.refinedPrompt || 'Refined prompt not provided by model.';
+                
+                showMessage('Prompt and description generated successfully!');
+
+            } catch (error) {
+                console.error('Prompt Generation Error:', error);
+                descriptionOutput.textContent = `Error during analysis.`;
+                promptOutput.textContent = `Error: Failed to generate prompt. ${error.message}`;
+                showMessage('Prompt generation failed. Check console for details.', true);
+            } finally {
+                showPromptLoading(false);
+            }
+        }
+
+        function copyRefinedPrompt() {
+            const promptOutput = document.getElementById('refined-prompt-output');
+            const promptText = promptOutput.textContent.trim();
+
+            if (promptText.startsWith('Your high-quality, refined image prompt') || promptText.startsWith('Generating') || promptText.startsWith('Error:')) {
+                showMessage('No valid prompt to copy yet.', true);
+                return;
+            }
+
+            try {
+                const tempTextArea = document.createElement('textarea');
+                tempTextArea.value = promptText;
+                document.body.appendChild(tempTextArea);
+                tempTextArea.select();
+                document.execCommand('copy');
+                document.body.removeChild(tempTextArea);
+                
+                showMessage('Refined prompt copied to clipboard!');
+            } catch (err) {
+                console.error('Copy failed:', err);
+                showMessage('Failed to copy text. Please select and copy manually.', true);
+            }
+        }
+
+        // --- Image Generation Logic (Text to Image) ---
+        
+        // Handles Face Reference Image Upload
+        async function handleFaceUpload(event) {
+            const file = event.target.files[0];
+            const previewContainer = document.getElementById('face-preview-container');
+            const placeholder = document.getElementById('face-upload-placeholder');
+            const previewImage = document.getElementById('face-preview');
+
+            if (file && file.type.startsWith('image/')) {
+                currentFaceMimeType = file.type;
+                try {
+                    const base64Url = await fileToBase64(file);
+                    currentFaceBase64 = base64Url.split(',')[1];
+                    
+                    previewImage.src = base64Url;
+                    previewContainer.classList.remove('hidden');
+                    placeholder.classList.add('hidden');
+                    showMessage(`Face reference uploaded successfully: ${file.name}`);
+                    document.getElementById('aspect-ratio-note').classList.remove('hidden');
+                } catch (error) {
+                    console.error('File reading failed:', error);
+                    showMessage('Could not read face reference file.', true);
+                    resetFaceUpload();
+                }
+            } else {
+                if (file) {
+                    showMessage('Please upload a valid image file (JPEG, PNG).', true);
+                }
+                resetFaceUpload();
+            }
+        }
+
+        function resetFaceUpload() {
+            currentFaceBase64 = null;
+            currentFaceMimeType = null;
+            document.getElementById('face-upload-input').value = '';
+            document.getElementById('face-preview-container').classList.add('hidden');
+            document.getElementById('face-upload-placeholder').classList.remove('hidden');
+            document.getElementById('face-preview').src = '';
+            document.getElementById('aspect-ratio-note').classList.add('hidden');
+            showMessage('Face reference removed.', true); 
+        }
+
+        // Manages the visual state of the aspect ratio buttons
+        function selectRatio(selectedButton) {
+            // Remove active state from all buttons
+            document.querySelectorAll('.ratio-button').forEach(button => {
+                button.classList.remove('bg-primary', 'text-white', 'shadow-lg', 'shadow-primary/30');
+                button.classList.add('bg-gray-700', 'text-gray-300', 'hover:bg-gray-600');
+            });
+
+            // Add active state to the clicked button
+            selectedButton.classList.remove('bg-gray-700', 'text-gray-300', 'hover:bg-gray-600');
+            selectedButton.classList.add('bg-primary', 'text-white', 'shadow-lg', 'shadow-primary/30');
+
+            // Update the hidden input with the selected value
+            document.getElementById('selected-aspect-ratio').value = selectedButton.dataset.ratio;
+        }
+        
+        function showImageLoading(isLoading) {
+            document.getElementById('image-loading-indicator').classList.toggle('hidden', !isLoading);
+            document.getElementById('generate-image-button').disabled = isLoading;
+            document.getElementById('generate-image-button').classList.toggle('opacity-50', isLoading);
+            document.getElementById('generate-image-button').classList.toggle('cursor-not-allowed', isLoading);
+            // Disable download button when generating starts
+            document.getElementById('download-image-button').disabled = isLoading;
+        }
+
+        async function generateImage() {
+            const promptInput = document.getElementById('image-prompt-input');
+            const aspectRatioInput = document.getElementById('selected-aspect-ratio');
+            
+            const prompt = promptInput.value.trim();
+            const aspectRatio = aspectRatioInput.value;
+            
+            const imageContainer = document.getElementById('generated-image-container');
+            const isFaceReferenceUsed = currentFaceBase64 !== null;
+
+            if (prompt.length < 10) {
+                showMessage('Please enter a detailed prompt (at least 10 characters).', true);
+                return;
+            }
+
+            // Always clear the container and start loading
+            imageContainer.innerHTML = ''; 
+            showImageLoading(true);
+            
+            let imageUrl = null;
+            let finalPrompt = prompt;
+
+            try {
+                if (isFaceReferenceUsed) {
+                    // --- Multimodal Generation (Face Reference) using gemini-2.5-flash-image-preview ---
+                    // **ENHANCED PROMPT FOR MAXIMUM FACE FIDELITY**
+                    finalPrompt = `STRICT IDENTITY PRESERVATION. Use the uploaded image as the ONLY and ABSOLUTE source for the face. Integrate this face's identity, features (eyes, nose, mouth, bone structure), and exact likeness into the scene described by the prompt: "${prompt}". The final result must look like the person in the reference photo, maintaining their unique identity at a near-DNA level, while successfully executing the style of the scene. The output must be photorealistic and free of text.`;
+
+                    const contents = [
+                        {
+                            inlineData: {
+                                mimeType: currentFaceMimeType,
+                                data: currentFaceBase64
+                            }
+                        },
+                        { text: finalPrompt }
+                    ];
+
+                    const payload = {
+                        contents: [{ parts: contents }],
+                        generationConfig: {
+                            responseModalities: ['IMAGE'], // Request image output
+                        },
+                    };
+
+                    const response = await exponentialBackoffFetch(imageToImageApiUrl, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify(payload)
+                    });
+
+                    if (!response.ok) {
+                        throw new Error(`HTTP error! status: ${response.status}`);
+                    }
+
+                    const result = await response.json();
+                    const part = result?.candidates?.[0]?.content?.parts?.find(p => p.inlineData);
+                    const base64Data = part?.inlineData?.data;
+                    
+                    if (!base64Data) {
+                        console.error('Multimodal API Result when image data was missing:', result);
+                        throw new Error('Image generation failed: Could not generate image using face reference.');
+                    }
+                    imageUrl = `data:${part.inlineData.mimeType};base64,${base64Data}`;
+                    showMessage(`Image generated successfully using enhanced face reference!`);
+
+                } else {
+                    // --- Text-Only Generation using imagen-3.0-generate-002 ---
+                    
+                    const payload = {
+                        instances: { prompt: prompt },
+                        parameters: { 
+                            "sampleCount": 1,
+                            "aspectRatio": aspectRatio // Use the selected aspect ratio
+                        }
+                    };
+
+                    const response = await exponentialBackoffFetch(imageApiUrl, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify(payload)
+                    });
+
+                    if (!response.ok) {
+                        throw new Error(`HTTP error! status: ${response.status}`);
+                    }
+
+                    const result = await response.json();
+                    const base64Data = result.predictions?.[0]?.bytesBase64Encoded;
+                    
+                    if (!base64Data) {
+                        throw new Error('Image generation failed: No image data received.');
+                    }
+                    imageUrl = `data:image/png;base64,${base64Data}`;
+                    showMessage(`Image generated successfully with ratio ${aspectRatio}!`);
+                }
+
+                // Display the image
+                const imgElement = document.createElement('img');
+                imgElement.src = imageUrl;
+                imgElement.alt = "Generated Image";
+                imgElement.className = "w-full h-auto rounded-xl shadow-2xl transition-opacity duration-500 opacity-0";
+                
+                imageContainer.appendChild(imgElement);
+
+                // Fade in the image and enable download
+                setTimeout(() => imgElement.classList.remove('opacity-0'), 10);
+                document.getElementById('download-image-button').disabled = false;
+                
+            } catch (error) {
+                console.error('Image Generation Error:', error);
+                
+                let displayMessage = `Error: Image generation failed. ${error.message}`;
+                
+                // Provide more context for common, generic API/network errors
+                if (error.message.includes('API Error:') || error.message.includes('HTTP error!')) {
+                    displayMessage = `Image generation failed. This often happens due to a service limit, a content violation, or a temporary network issue. Please check the Developer Console for full technical details.`;
+                }
+
+                imageContainer.innerHTML = `<p class="text-red-400 p-4">${displayMessage}</p>`;
+                showMessage('Image generation failed. Check console for details.', true);
+            } finally {
+                showImageLoading(false);
+            }
+        }
+
+        // --- Image To Image Logic ---
+
+        async function handleI2iUpload(event) {
+            const file = event.target.files[0];
+            const previewContainer = document.getElementById('i2i-image-preview-container');
+            const placeholder = document.getElementById('i2i-image-upload-placeholder');
+            const previewImage = document.getElementById('i2i-image-preview');
+
+            if (file && file.type.startsWith('image/')) {
+                currentI2iMimeType = file.type;
+                try {
+                    const base64Url = await fileToBase64(file);
+                    currentI2iBase64 = base64Url.split(',')[1];
+                    
+                    previewImage.src = base64Url;
+                    previewContainer.classList.remove('hidden');
+                    placeholder.classList.add('hidden');
+                    showMessage(`Source image uploaded successfully: ${file.name}`);
+                } catch (error) {
+                    console.error('File reading failed:', error);
+                    showMessage('Could not read image file.', true);
+                    resetI2iUpload();
+                }
+            } else {
+                if (file) {
+                    showMessage('Please upload a valid image file (JPEG, PNG).', true);
+                }
+                resetI2iUpload();
+            }
+        }
+
+        function resetI2iUpload() {
+            currentI2iBase64 = null;
+            currentI2iMimeType = null;
+            document.getElementById('i2i-image-upload-input').value = '';
+            document.getElementById('i2i-image-preview-container').classList.add('hidden');
+            document.getElementById('i2i-image-upload-placeholder').classList.remove('hidden');
+            document.getElementById('i2i-image-preview').src = '';
+            showMessage('Source image removed.', true); 
+        }
+
+        function showI2iLoading(isLoading) {
+            document.getElementById('i2i-loading-indicator').classList.toggle('hidden', !isLoading);
+            document.getElementById('generate-i2i-button').disabled = isLoading;
+            document.getElementById('generate-i2i-button').classList.toggle('opacity-50', isLoading);
+            document.getElementById('generate-i2i-button').classList.toggle('cursor-not-allowed', isLoading);
+            // Disable download button when generating starts
+            document.getElementById('download-i2i-button').disabled = isLoading;
+        }
+
+        async function generateModifiedImage() {
+            const promptInput = document.getElementById('i2i-prompt-input');
+            const prompt = promptInput.value.trim();
+            const imageContainer = document.getElementById('i2i-generated-image-container');
+
+            if (!currentI2iBase64) {
+                showMessage('Please upload a source image to modify.', true);
+                return;
+            }
+
+            if (prompt.length < 5) {
+                showMessage('Please provide a modification prompt.', true);
+                return;
+            }
+
+            // Always clear the container and start loading
+            imageContainer.innerHTML = ''; 
+            showI2iLoading(true);
+
+            // 1. Construct the contents payload for multimodal input (image + text)
+            const contents = [
+                {
+                    inlineData: {
+                        mimeType: currentI2iMimeType,
+                        data: currentI2iBase64
+                    }
+                },
+                {
+                    text: `Based on the provided image, transform it into a new image following this description: "${prompt}". Maintain the composition but apply the new style and elements described. Do not use text labels in the image.`
+                }
+            ];
+
+            // 2. Construct the full API payload for multimodal output (Image to Image model)
+            const payload = {
+                contents: [{ parts: contents }],
+                generationConfig: {
+                    responseModalities: ['IMAGE'], // Request image output
+                },
+            };
+
+            try {
+                const response = await exponentialBackoffFetch(imageToImageApiUrl, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(payload)
+                });
+
+                if (!response.ok) {
+                    throw new Error(`HTTP error! status: ${response.status}`);
+                }
+
+                const result = await response.json();
+                
+                const part = result?.candidates?.[0]?.content?.parts?.find(p => p.inlineData);
+                const base64Data = part?.inlineData?.data;
+
+                if (!base64Data) {
+                    console.error('API Result when image data was missing:', result);
+                    
+                    let errorDetails = 'No image data received.';
+                    const feedback = result.promptFeedback;
+                    if (feedback && feedback.blockReason) {
+                        errorDetails = `Content Blocked: ${feedback.blockReason}`;
+                    } else if (result.error) {
+                         errorDetails = `API Error: ${result.error.message}`;
+                    }
+
+                    throw new Error(`Image generation failed. Details: ${errorDetails}`);
+                }
+                
+                const imageUrl = `data:${part.inlineData.mimeType};base64,${base64Data}`;
+                
+                const imgElement = document.createElement('img');
+                imgElement.src = imageUrl;
+                imgElement.alt = "Modified Image";
+                imgElement.className = "w-full h-auto rounded-xl shadow-2xl transition-opacity duration-500 opacity-0";
+                
+                imageContainer.appendChild(imgElement);
+
+                // Fade in the image and enable download
+                setTimeout(() => imgElement.classList.remove('opacity-0'), 10);
+                document.getElementById('download-i2i-button').disabled = false;
+                
+                showMessage('Image modified successfully!');
+
+            } catch (error) {
+                console.error('Image To Image Generation Error:', error);
+                
+                let displayMessage = `Error: Image modification failed. ${error.message}`;
+                
+                // Provide more context for common, generic API/network errors
+                if (error.message.includes('API Error:') || error.message.includes('HTTP error!')) {
+                    displayMessage = `Image modification failed. This often happens due to a service limit, a content violation, or a temporary network issue. Please check the Developer Console for full technical details.`;
+                }
+
+                imageContainer.innerHTML = `<p class="text-red-400 p-4">${displayMessage}</p>`;
+                showMessage('Image modification failed. Check console for details.', true);
+            } finally {
+                showI2iLoading(false);
+            }
+        }
+
+        // --- AI Headshot Generator Handlers ---
+        
+        async function handleHeadshotUpload(event) {
+            const file = event.target.files[0];
+            const previewContainer = document.getElementById('headshot-image-preview-container');
+            const placeholder = document.getElementById('headshot-image-upload-placeholder');
+            const previewImage = document.getElementById('headshot-image-preview');
+
+            if (file && file.type.startsWith('image/')) {
+                currentHeadshotMimeType = file.type;
+                try {
+                    const base64Url = await fileToBase64(file);
+                    currentHeadshotBase64 = base64Url.split(',')[1];
+                    
+                    previewImage.src = base64Url;
+                    previewContainer.classList.remove('hidden');
+                    placeholder.classList.add('hidden');
+                    showMessage(`Source image uploaded successfully: ${file.name}`);
+                } catch (error) {
+                    console.error('File reading failed:', error);
+                    showMessage('Could not read image file.', true);
+                    resetHeadshotUpload();
+                }
+            } else {
+                if (file) {
+                    showMessage('Please upload a valid image file (JPEG, PNG).', true);
+                }
+                resetHeadshotUpload();
+            }
+        }
+
+        function resetHeadshotUpload() {
+            currentHeadshotBase64 = null;
+            currentHeadshotMimeType = null;
+            document.getElementById('headshot-upload-input').value = '';
+            document.getElementById('headshot-image-preview-container').classList.add('hidden');
+            document.getElementById('headshot-image-upload-placeholder').classList.remove('hidden');
+            document.getElementById('headshot-image-preview').src = '';
+            showMessage('Source image removed.', true); 
+        }
+
+        function showHeadshotLoading(isLoading) {
+            document.getElementById('headshot-loading-indicator').classList.toggle('hidden', !isLoading);
+            document.getElementById('generate-headshot-button').disabled = isLoading;
+            document.getElementById('generate-headshot-button').classList.toggle('opacity-50', isLoading);
+            document.getElementById('generate-headshot-button').classList.toggle('cursor-not-allowed', isLoading);
+            document.getElementById('download-headshot-button').disabled = isLoading;
+        }
+
+        async function generateHeadshot() {
+            const imageContainer = document.getElementById('headshot-generated-image-container');
+
+            if (!currentHeadshotBase64) {
+                showMessage('Please upload a source image for the headshot.', true);
+                return;
+            }
+            
+            imageContainer.innerHTML = ''; 
+            showHeadshotLoading(true);
+
+            // Strong prompt for professional headshot
+            const headshotPrompt = "Transform the person in the uploaded image into a professional business headshot. Apply sharp focus, soft studio lighting (key light and rim light), neutral grey or blurred background, and ensure the subject is wearing clean, business-appropriate clothing (like a blazer, collared shirt, or professional top). Maintain the subject's exact facial likeness and expression, but update the style to look like a high-end corporate portrait suitable for LinkedIn or a company website. Output must be a photorealistic, high-resolution image.";
+
+            const contents = [
+                {
+                    inlineData: {
+                        mimeType: currentHeadshotMimeType,
+                        data: currentHeadshotBase64
+                    }
+                },
+                {
+                    text: headshotPrompt
+                }
+            ];
+
+            const payload = {
+                contents: [{ parts: contents }],
+                generationConfig: {
+                    responseModalities: ['IMAGE'],
+                },
+            };
+
+            try {
+                const response = await exponentialBackoffFetch(imageToImageApiUrl, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(payload)
+                });
+
+                if (!response.ok) {
+                    throw new Error(`HTTP error! status: ${response.status}`);
+                }
+
+                const result = await response.json();
+                const part = result?.candidates?.[0]?.content?.parts?.find(p => p.inlineData);
+                const base64Data = part?.inlineData?.data;
+
+                if (!base64Data) {
+                    console.error('API Result when image data was missing:', result);
+                    let errorDetails = 'No image data received.';
+                    const feedback = result.promptFeedback;
+                    if (feedback && feedback.blockReason) {
+                        errorDetails = `Content Blocked: ${feedback.blockReason}`;
+                    } else if (result.error) {
+                         errorDetails = `API Error: ${result.error.message}`;
+                    }
+                    throw new Error(`Image generation failed. Details: ${errorDetails}`);
+                }
+                
+                const imageUrl = `data:${part.inlineData.mimeType};base64,${base64Data}`;
+                
+                const imgElement = document.createElement('img');
+                imgElement.src = imageUrl;
+                imgElement.alt = "Generated Headshot";
+                imgElement.className = "w-full h-auto rounded-xl shadow-2xl transition-opacity duration-500 opacity-0";
+                
+                imageContainer.appendChild(imgElement);
+
+                setTimeout(() => imgElement.classList.remove('opacity-0'), 10);
+                document.getElementById('download-headshot-button').disabled = false;
+                
+                showMessage('Headshot generated successfully!');
+
+            } catch (error) {
+                console.error('Headshot Generation Error:', error);
+                
+                let displayMessage = `Error: Headshot generation failed. ${error.message}`;
+                
+                if (error.message.includes('API Error:') || error.message.includes('HTTP error!')) {
+                    displayMessage = `Headshot generation failed. This often happens due to a service limit, a content violation, or a temporary network issue. Please check the Developer Console for full technical details.`;
+                }
+
+                imageContainer.innerHTML = `<p class="text-red-400 p-4">${displayMessage}</p>`;
+                showMessage('Headshot generation failed. Check console for details.', true);
+            } finally {
+                showHeadshotLoading(false);
+            }
+        }
+
+        // --- Ask Anything Logic (Chat) ---
+
+        function appendMessage(sender, text) {
+            const history = document.getElementById('chat-history');
+            const messageDiv = document.createElement('div');
+            
+            messageDiv.className = `p-3 rounded-xl max-w-[85%] mb-4 whitespace-pre-wrap shadow-md`;
+            
+            if (sender === 'user') {
+                messageDiv.classList.add('user-message', 'ml-auto');
+            } else {
+                messageDiv.classList.add('ai-message', 'mr-auto');
+                // Use a different color for the AI background in chat
+                messageDiv.classList.remove('ai-message');
+                messageDiv.classList.add('bg-gray-700'); 
+            }
+            
+            // Render text with Markdown formatting support
+            messageDiv.innerHTML = `<p class="font-bold mb-1">${sender === 'user' ? 'You' : 'AI Assistant'}:</p> ${text}`;
+            
+            history.appendChild(messageDiv);
+            history.scrollTop = history.scrollHeight; // Scroll to bottom
+        }
+
+        function showChatLoading(isLoading) {
+            document.getElementById('chat-loading-indicator').classList.toggle('hidden', !isLoading);
+            document.getElementById('chat-send-button').disabled = isLoading;
+            document.getElementById('chat-input').disabled = isLoading;
+            
+            const button = document.getElementById('chat-send-button');
+            button.classList.toggle('opacity-50', isLoading);
+            button.classList.toggle('cursor-not-allowed', isLoading);
+        }
+
+        async function generateAnswer() {
+            const input = document.getElementById('chat-input');
+            const query = input.value.trim();
+
+            if (!query) {
+                showMessage('Please enter a question or command.', true);
+                return;
+            }
+
+            appendMessage('user', query);
+            input.value = ''; // Clear input immediately
+            showChatLoading(true);
+
+            // Placeholder for AI response while fetching
+            const history = document.getElementById('chat-history');
+            const tempResponseDiv = document.createElement('div');
+            tempResponseDiv.className = 'p-3 rounded-xl max-w-[85%] mb-4 mr-auto bg-gray-700 text-gray-400 shadow-md';
+            tempResponseDiv.innerHTML = '<p class="font-bold mb-1">AI Assistant:</p> <span class="animate-pulse">Thinking...</span>';
+            history.appendChild(tempResponseDiv);
+            history.scrollTop = history.scrollHeight;
+
+            // 1. Construct the API payload for text generation with grounding
+            const payload = {
+                contents: [{ parts: [{ text: query }] }],
+                // System Instruction to guide the model's persona
+                systemInstruction: {
+                    parts: [{ text: "You are a helpful, conversational AI assistant that uses Google Search to provide accurate, up-to-date answers in a friendly tone. Format your response clearly using markdown." }]
+                },
+                // Crucial: Use Google Search Grounding for accurate, real-time answers
+                tools: [{ "google_search": {} }]
+            };
+
+            try {
+                const response = await exponentialBackoffFetch(promptApiUrl, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(payload)
+                });
+
+                if (!response.ok) {
+                    throw new Error(`HTTP error! status: ${response.status}`);
+                }
+
+                const result = await response.json();
+                const aiText = result.candidates?.[0]?.content?.parts?.[0]?.text;
+                
+                if (!aiText) {
+                    throw new Error('Received empty response from the model.');
+                }
+
+                // Replace the temporary message with the actual response
+                history.removeChild(tempResponseDiv);
+                appendMessage('ai', aiText);
+                showMessage('Answer generated!');
+
+            } catch (error) {
+                console.error('Chat Generation Error:', error);
+                history.removeChild(tempResponseDiv);
+                appendMessage('ai', `I apologize, but I encountered an error while processing your request: ${error.message}`);
+                showMessage('Chat generation failed. See console for details.', true);
+            } finally {
+                showChatLoading(false);
+            }
+        }
+        
+        // Initial setup on load
+        window.onload = () => {
+            // Ensure all views are hidden and then set the initial state to 'Welcome'
+            Object.values(VIEW_IDS).forEach(id => {
+                document.getElementById(id).classList.add('hidden');
+            });
+            setActiveWorkflow('Welcome'); 
+        };
+    </script>
+</head>
+<!-- Default dark mode styling --><body class="bg-background text-text-color min-h-screen">
+
+    <!-- Notification/Message Box (Replaces alert()) --><div id="message-box" class="fixed top-5 left-1/2 -translate-x-1/2 bg-green-600 text-white p-4 rounded-lg shadow-2xl z-50 hidden transition-opacity duration-300" role="alert">
+        <div class="flex items-center space-x-2">
+            <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z"></path></svg>
+            <span id="message-text" class="font-medium"></span>
+            <button onclick="hideMessageBox()" class="ml-4 text-white hover:text-gray-200 focus:outline-none">
+                &times;
+            </button>
+        </div>
+    </div>
+
+
+    <!-- Main Content Container --><div class="container mx-auto px-4 py-8 md:py-16">
+        <!-- Main Workflow Container - This holds the active screen -->
+        <div id="workflow-container" class="max-w-7xl mx-auto">
+            
+            <!-- 1. Welcome View (Initial Buttons) -->
+            <div id="welcome-view" class="flex flex-col items-center justify-center gap-6 md:gap-8 transition-opacity duration-300">
+                
+                <!-- Title and Tagline (ONLY VISIBLE ON HOME SCREEN) -->
+                <div class="text-center mb-12 w-full">
+                    <!-- Main Title --><h1 class="text-4xl md:text-5xl font-bold text-text-color mb-2">
+                        PJR Info Tek
+                    </h1>
+                    <!-- Static Tag Line --><p class="text-3xl text-yellow-400">
+                        AI Creation Studio
+                    </p>
+                </div>
+
+                <!-- Workflow Buttons (6 items - adjusted width for desktop row) -->
+                <div class="flex flex-wrap justify-center items-stretch gap-6 md:gap-8 w-full">
+                    
+                    <!-- Button 1 (Position 1): Ask Anything --><button 
+                        id="btn-ask-anything"
+                        onclick="setActiveWorkflow('Ask Anything')" 
+                        class="main-button w-full sm:w-[45%] lg:w-[15.5%] p-6 sm:p-8 bg-gray-800 hover:bg-gray-700 transition duration-300 ease-in-out transform hover:scale-[1.02] rounded-xl shadow-lg border-2 border-gray-700 focus:outline-none focus:ring-4 focus:ring-primary/50"
+                    >
+                        <div class="text-3xl sm:text-4xl font-bold mb-2">🧠</div>
+                        <h2 class="text-xl sm:text-2xl font-semibold">Ask Anything</h2>
+                        <p class="text-sm text-gray-400 mt-1 hidden sm:block">Get accurate, general knowledge answers.</p>
+                    </button>
+
+                    <!-- Button 2 (Position 2): AI Headshot Generator (NEW) --><button 
+                        id="btn-ai-headshot-generator"
+                        onclick="setActiveWorkflow('AI Headshot Generator')" 
+                        class="main-button w-full sm:w-[45%] lg:w-[15.5%] p-6 sm:p-8 bg-gray-800 hover:bg-gray-700 transition duration-300 ease-in-out transform hover:scale-[1.02] rounded-xl shadow-lg border-2 border-gray-700 focus:outline-none focus:ring-4 focus:ring-primary/50"
+                    >
+                        <div class="text-3xl sm:text-4xl font-bold mb-2">👔</div>
+                        <h2 class="text-xl sm:text-2xl font-semibold">AI Headshot Generator</h2>
+                        <p class="text-sm text-gray-400 mt-1 hidden sm:block">Generate professional headshots with AI.</p>
+                    </button>
+
+                    <!-- Button 3 (Position 3): Image Prompt Generator --><button 
+                        id="btn-image-prompt-generator"
+                        onclick="setActiveWorkflow('Image Prompt Generator')" 
+                        class="main-button w-full sm:w-[45%] lg:w-[15.5%] p-6 sm:p-8 bg-gray-800 hover:bg-gray-700 transition duration-300 ease-in-out transform hover:scale-[1.02] rounded-xl shadow-lg border-2 border-gray-700 focus:outline-none focus:ring-4 focus:ring-primary/50"
+                    >
+                        <div class="text-3xl sm:text-4xl font-bold mb-2">💡</div>
+                        <h2 class="text-xl sm:text-2xl font-semibold">Prompt Generator</h2>
+                        <p class="text-sm text-gray-400 mt-1 hidden sm:block">Craft perfect prompts for stunning visual results.</p>
+                    </button>
+
+                    <!-- Button 4 (Position 4): Text to Image --><button 
+                        id="btn-text-to-photo"
+                        onclick="setActiveWorkflow('Text to Image')" 
+                        class="main-button w-full sm:w-[45%] lg:w-[15.5%] p-6 sm:p-8 bg-gray-800 hover:bg-gray-700 transition duration-300 ease-in-out transform hover:scale-[1.02] rounded-xl shadow-lg border-2 border-gray-700 focus:outline-none focus:ring-4 focus:ring-primary/50"
+                    >
+                        <div class="text-3xl sm:text-4xl font-bold mb-2">🖼️</div>
+                        <h2 class="text-xl sm:text-2xl font-semibold">Text to Image</h2>
+                        <p class="text-sm text-gray-400 mt-1 hidden sm:block">Generate images from descriptive text inputs instantly.</p>
+                    </button>
+
+                    <!-- Button 5 (Position 5): Image To Image --><button 
+                        id="btn-image-to-image"
+                        onclick="setActiveWorkflow('Image To Image')" 
+                        class="main-button w-full sm:w-[45%] lg:w-[15.5%] p-6 sm:p-8 bg-gray-800 hover:bg-gray-700 transition duration-300 ease-in-out transform hover:scale-[1.02] rounded-xl shadow-lg border-2 border-gray-700 focus:outline-none focus:ring-4 focus:ring-primary/50"
+                    >
+                        <div class="text-3xl sm:text-4xl font-bold mb-2">🔄</div>
+                        <h2 class="text-xl sm:text-2xl font-semibold">Image To Image</h2>
+                        <p class="text-sm text-gray-400 mt-1 hidden sm:block">Transform existing images using new styles or elements.</p>
+                    </button>
+                    
+                </div>
+            </div>
+
+            <!-- 2. Image Prompt Generator View (Content) - ENHANCED STYLING -->
+            <div id="prompt-generator-view" class="hidden transition-opacity duration-300 p-4 md:p-8 bg-gray-800 rounded-xl shadow-lg">
+                <h2 class="text-2xl font-semibold text-text-color mb-6 border-b border-gray-700 pb-2">Image Analysis & Prompt Refinement</h2>
+                
+                <!-- NEW: Upload Input Block (Outside the Grid) -->
+                <div class="mb-6">
+                    <label class="block text-sm font-medium text-gray-300 mb-2">Upload Image (Mandatory for Analysis)</label>
+                    <input type="file" id="image-upload-input" accept="image/*" onchange="handleImageUpload(event)"
+                        class="block w-full text-sm text-gray-400 p-3 bg-gray-700 rounded-lg border border-gray-600
+                        file:mr-4 file:py-2 file:px-4
+                        file:rounded-full file:border-0
+                        file:text-sm file:font-semibold
+                        file:bg-primary file:text-white
+                        hover:file:bg-indigo-700
+                        cursor-pointer"
+                    />
+                </div>
+
+                <!-- Two-Column Grid for Visualization/Description -->
+                <!-- items-stretch ensures both columns are the same overall height -->
+                <div class="grid grid-cols-1 lg:grid-cols-2 gap-6 mb-8 lg:items-stretch">
+                    
+                    <!-- LEFT COLUMN: Image Preview Area -->
+                    <div class="flex flex-col h-full">
+                        <h3 class="text-xl font-medium text-gray-300 mb-2">Image Preview</h3>
+                        <!-- Preview Box: flex-grow ensures it fills the available vertical space -->
+                        <div class="p-4 bg-gray-900 border-2 border-dashed border-primary/50 rounded-xl flex-grow flex flex-col justify-center items-center relative shadow-inner shadow-black/30">
+                            
+                            <!-- Placeholder -->
+                            <div id="image-upload-placeholder" class="text-center text-gray-500 text-sm flex-grow flex items-center justify-center absolute inset-0">
+                                <div class="text-center">
+                                    <svg class="w-10 h-10 mx-auto mb-2" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16l4.586-4.586a2 2 0 012.828 0L16 16m-2-2l1.586-1.586a2 2 0 012.828 0L20 14m-12 5h12a2 2 0 002-2V7a2 2 0 00-2-2H6a2 2 0 00-2 2v10a2 2 0 002 2z"></path></svg>
+                                    Image preview will appear here.
+                                </div>
+                            </div>
+
+                            <!-- Image Preview -->
+                            <div id="image-preview-container" class="hidden text-center flex-grow flex flex-col justify-center items-center w-full h-full">
+                                <img id="image-preview" class="max-w-full max-h-full object-contain rounded-lg" alt="Image Preview"/>
+                                <button onclick="resetImageUpload()" class="absolute bottom-2 right-2 text-sm px-2 py-1 bg-red-800/70 text-red-100 rounded-lg hover:bg-red-700 transition">Remove</button>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- RIGHT COLUMN: Image Description Output -->
+                    <div class="flex flex-col h-full">
+                        <h3 class="text-xl font-medium text-gray-300 mb-2">Image Description</h3>
+                        <!-- Description Box: flex-grow ensures it fills the available vertical space -->
+                        <pre id="image-description-output" class="whitespace-pre-wrap p-4 bg-gray-900 border border-indigo-500/30 rounded-lg text-gray-200 text-sm italic flex-grow shadow-inner shadow-black/30">Image description will appear here after analysis. This section provides a concise overview of the uploaded image's content and style.</pre>
+                    </div>
+                </div>
+                
+                <!-- Action Buttons (Combined and centralized below the grid) -->
+                <div class="flex flex-col sm:flex-row justify-center gap-4 mb-6">
+                    <!-- Analyze Button (Primary Action) -->
+                    <button id="generate-prompt-button" onclick="generateRefinedPrompt()" 
+                        class="px-6 py-3 font-semibold rounded-lg transition duration-300 transform hover:scale-[1.01] shadow-xl shadow-primary/20 
+                               bg-gradient-to-r from-primary to-indigo-500 hover:from-indigo-500 hover:to-primary text-white w-full sm:w-auto
+                               flex items-center justify-center">
+                        Analyze and Generate Prompt
+                    </button>
+                    <!-- Copy Button (Secondary Action) -->
+                    <button onclick="copyRefinedPrompt()" 
+                        class="px-6 py-3 bg-gray-600 hover:bg-gray-500 text-text-color font-semibold rounded-lg transition duration-200 shadow-md w-full sm:w-auto">
+                        Copy Refined Prompt
+                    </button>
+                </div>
+
+                <!-- Loading Indicator -->
+                <div id="loading-indicator" class="hidden text-center py-6 text-primary">
+                    <svg class="animate-spin h-8 w-8 mx-auto mb-2 text-primary" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
+                        <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
+                        <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
+                    </svg>
+                    <p>Analyzing image and refining prompt...</p>
+                </div>
+
+                <!-- Refined Prompt Output (Now dedicated section below the two-column area) -->
+                <div class="mt-8">
+                    <h3 class="text-xl font-medium text-text-color mb-3 border-b border-gray-700 pb-2">Refined Prompt Output</h3>
+                    <!-- ENHANCED: Richer background and subtle border/shadow -->
+                    <pre id="refined-prompt-output" class="whitespace-pre-wrap p-4 min-h-[100px] bg-gray-900 border border-indigo-500/30 rounded-lg text-gray-200 text-sm italic shadow-inner shadow-black/30">Your high-quality, refined image prompt will appear here. This can be used in the 'Text to Image' section!</pre>
+                </div>
+            </div>
+
+            <!-- 3. Text to Image View (Content) -->
+            <div id="text-to-photo-view" class="hidden transition-opacity duration-300 p-4 md:p-8 bg-gray-800 rounded-xl shadow-lg">
+                <h2 class="text-2xl font-semibold text-text-color mb-6 border-b border-gray-700 pb-2">Text to Image Generation</h2>
+
+                <!-- Prompt Input -->
+                <div class="mb-6">
+                    <label for="image-prompt-input" class="block text-sm font-medium text-gray-300 mb-2">Detailed Image Prompt</label>
+                    <textarea id="image-prompt-input" rows="4" placeholder="Enter your detailed, refined image prompt here (e.g., A cinematic wide shot of a futuristic samurai standing on a neon-lit rooftop, volumetric fog, 8k, Unreal Engine 5)."
+                        class="w-full p-3 bg-gray-700 border border-gray-600 rounded-lg text-gray-100 focus:ring-primary focus:border-primary transition duration-200 resize-none"></textarea>
+                </div>
+                
+                <!-- Face Reference Upload (New Feature) -->
+                <div class="mb-6 p-4 bg-gray-900 rounded-xl border border-gray-700">
+                    <h3 class="text-xl font-medium text-text-color mb-3">Face Reference (Optional)</h3>
+                    <label class="block text-sm font-medium text-gray-300 mb-2">Upload an image of a face to include in the generation:</label>
+                    <div class="flex items-center space-x-4">
+                        <input type="file" id="face-upload-input" accept="image/*" onchange="handleFaceUpload(event)"
+                            class="block w-full text-sm text-gray-400 p-3 bg-gray-700 rounded-lg border border-gray-600
+                            file:mr-4 file:py-2 file:px-4 file:rounded-full file:border-0 file:text-sm file:font-semibold
+                            file:bg-indigo-400 file:text-white hover:file:bg-indigo-300 cursor-pointer"
+                        />
+                        <button onclick="resetFaceUpload()" class="text-sm px-3 py-2 bg-red-700/70 text-white rounded-lg hover:bg-red-600 transition min-w-[70px]">Remove</button>
+                    </div>
+                    
+                    <div class="mt-4 p-2 border-2 border-dashed border-gray-700 rounded-lg h-32 flex items-center justify-center relative">
+                        <!-- Placeholder -->
+                        <div id="face-upload-placeholder" class="text-center text-gray-500 text-sm">
+                            Face preview (optional)
+                        </div>
+                        <!-- Image Preview -->
+                        <div id="face-preview-container" class="hidden text-center w-full h-full flex flex-col justify-center items-center">
+                            <img id="face-preview" class="max-w-full max-h-full object-contain rounded-lg" alt="Face Preview"/>
+                        </div>
+                    </div>
+                </div>
+                
+
+                <!-- Aspect Ratio Selector (Buttons) -->
+                <div class="mb-6">
+                    <label class="block text-sm font-medium text-gray-300 mb-2">Aspect Ratio</label>
+                    <div id="aspect-ratio-buttons" class="flex justify-between sm:justify-start gap-4 p-2 bg-gray-900 rounded-lg border border-gray-700">
+                        <!-- 1:1 Square (Default Active) -->
+                        <button type="button" data-ratio="1:1" onclick="selectRatio(this)" 
+                            class="ratio-button p-3 w-1/3 sm:w-auto flex-1 rounded-lg text-sm font-medium transition duration-200 
+                                   bg-primary text-white shadow-lg shadow-primary/30">
+                            Square (1:1)
+                        </button>
+                        <!-- 16:9 Landscape -->
+                        <button type="button" data-ratio="16:9" onclick="selectRatio(this)" 
+                            class="ratio-button p-3 w-1/3 sm:w-auto flex-1 rounded-lg text-sm font-medium transition duration-200 
+                                   bg-gray-700 text-gray-300 hover:bg-gray-600">
+                            Landscape (16:9)
+                        </button>
+                        <!-- 9:16 Portrait -->
+                        <button type="button" data-ratio="9:16" onclick="selectRatio(this)" 
+                            class="ratio-button p-3 w-1/3 sm:w-auto flex-1 rounded-lg text-sm font-medium transition duration-200 
+                                   bg-gray-700 text-gray-300 hover:bg-gray-600">
+                            Portrait (9:16)
+                        </button>
+                    </div>
+                    <input type="hidden" id="selected-aspect-ratio" value="1:1">
+                    <p id="aspect-ratio-note" class="hidden mt-2 text-sm text-yellow-400">
+                        *Note: Aspect Ratio is ignored when a Face Reference image is uploaded.
+                    </p>
+                </div>
+
+
+                <!-- Generation Button -->
+                <div class="flex flex-col sm:flex-row justify-center gap-4 mb-8">
+                    <button id="generate-image-button" onclick="generateImage()" 
+                        class="px-8 py-4 font-bold text-lg rounded-lg transition duration-300 transform hover:scale-[1.01] shadow-xl shadow-primary/30 
+                               bg-gradient-to-r from-green-500 to-teal-500 hover:from-teal-500 hover:to-green-500 text-white w-full sm:w-auto
+                               flex items-center justify-center">
+                        Generate Image
+                    </button>
+                </div>
+
+                <!-- Loading Indicator -->
+                <div id="image-loading-indicator" class="hidden text-center py-6 text-green-500">
+                    <svg class="animate-spin h-8 w-8 mx-auto mb-2 text-green-500" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
+                        <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
+                        <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
+                    </svg>
+                    <p>Creating your image...</p>
+                </div>
+
+                <!-- Generated Image Output -->
+                <div class="mt-8">
+                    <h3 class="text-xl font-medium text-text-color mb-3 border-b border-gray-700 pb-2">Generated Output</h3>
+                    <div id="generated-image-container" class="min-h-[300px] bg-gray-900 border border-teal-500/30 rounded-xl flex items-center justify-center text-gray-500 text-center p-4">
+                        Your generated image will appear here.
+                    </div>
+                    <!-- New Download Button -->
+                    <button id="download-image-button" onclick="downloadGeneratedImage()" disabled
+                        class="mt-4 px-6 py-3 bg-gray-600 hover:bg-gray-500 text-text-color font-semibold rounded-lg transition duration-200 shadow-md w-full disabled:opacity-50 disabled:cursor-not-allowed">
+                        Download Generated Image
+                    </button>
+                </div>
+            </div>
+
+            <!-- 4. Image to Image View (Content) -->
+            <div id="image-to-image-view" class="hidden transition-opacity duration-300 p-4 md:p-8 bg-gray-800 rounded-xl shadow-lg">
+                <h2 class="text-2xl font-semibold text-text-color mb-6 border-b border-gray-700 pb-2">Image To Image Transformation</h2>
+
+                <!-- Source Image Upload -->
+                <div class="mb-6">
+                    <label class="block text-sm font-medium text-gray-300 mb-2">Upload Source Image (Mandatory)</label>
+                    <input type="file" id="i2i-image-upload-input" accept="image/*" onchange="handleI2iUpload(event)"
+                        class="block w-full text-sm text-gray-400 p-3 bg-gray-700 rounded-lg border border-gray-600
+                        file:mr-4 file:py-2 file:px-4
+                        file:rounded-full file:border-0
+                        file:text-sm file:font-semibold
+                        file:bg-primary file:text-white
+                        hover:file:bg-indigo-700
+                        cursor-pointer"
+                    />
+                </div>
+
+                <!-- Modification Prompt Input -->
+                <div class="mb-6">
+                    <label for="i2i-prompt-input" class="block text-sm font-medium text-gray-300 mb-2">Modification Prompt (e.g., "Change the style to oil painting, add a crown")</label>
+                    <textarea id="i2i-prompt-input" rows="3" placeholder="Describe the style or content change you want to apply to the uploaded image."
+                        class="w-full p-3 bg-gray-700 border border-gray-600 rounded-lg text-gray-100 focus:ring-primary focus:border-primary transition duration-200 resize-none"></textarea>
+                </div>
+
+                <!-- Image Preview and Output -->
+                <div class="grid grid-cols-1 lg:grid-cols-2 gap-6 mb-8 lg:items-stretch">
+                    
+                    <!-- LEFT COLUMN: Source Image Preview -->
+                    <div class="flex flex-col h-full">
+                        <h3 class="text-xl font-medium text-gray-300 mb-2">Source Image Preview</h3>
+                        <div class="p-4 bg-gray-900 border-2 border-dashed border-primary/50 rounded-xl flex-grow flex flex-col justify-center items-center relative shadow-inner shadow-black/30">
+                            <div id="i2i-image-upload-placeholder" class="text-center text-gray-500 text-sm flex-grow flex items-center justify-center absolute inset-0">
+                                <div class="text-center">
+                                    <svg class="w-10 h-10 mx-auto mb-2" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16l4.586-4.586a2 2 0 012.828 0L16 16m-2-2l1.586-1.586a2 2 0 012.828 0L20 14m-12 5h12a2 2 0 002-2V7a2 2 0 00-2-2H6a2 2 0 00-2 2v10a2 2 0 002 2z"></path></svg>
+                                    Upload the image you wish to modify.
+                                </div>
+                            </div>
+                            <div id="i2i-image-preview-container" class="hidden text-center flex-grow flex flex-col justify-center items-center w-full h-full">
+                                <img id="i2i-image-preview" class="max-w-full max-h-full object-contain rounded-lg" alt="Source Image Preview"/>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- RIGHT COLUMN: Generated Image Output -->
+                    <div class="flex flex-col h-full">
+                        <h3 class="text-xl font-medium text-gray-300 mb-2">Modified Image Output</h3>
+                        <div id="i2i-generated-image-container" class="min-h-[300px] bg-gray-900 border border-primary/30 rounded-xl flex items-center justify-center text-gray-500 text-center p-4 flex-grow">
+                            Your modified image will appear here.
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Action Button -->
+                <div class="flex flex-col sm:flex-row justify-center gap-4 mb-6">
+                    <button id="generate-i2i-button" onclick="generateModifiedImage()" 
+                        class="px-8 py-4 font-bold text-lg rounded-lg transition duration-300 transform hover:scale-[1.01] shadow-xl shadow-primary/30 
+                               bg-gradient-to-r from-purple-500 to-pink-500 hover:from-pink-500 hover:to-purple-500 text-white w-full sm:w-auto
+                               flex items-center justify-center">
+                        Generate Modified Image
+                    </button>
+                </div>
+
+                <!-- Loading Indicator -->
+                <div id="i2i-loading-indicator" class="hidden text-center py-6 text-purple-500">
+                    <svg class="animate-spin h-8 w-8 mx-auto mb-2 text-purple-500" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
+                        <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
+                        <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
+                        </svg>
+                    <p>Applying modifications to image...</p>
+                </div>
+                <!-- New Download Button -->
+                <button id="download-i2i-button" onclick="downloadModifiedImage()" disabled
+                    class="mt-4 px-6 py-3 bg-gray-600 hover:bg-gray-500 text-text-color font-semibold rounded-lg transition duration-200 shadow-md w-full disabled:opacity-50 disabled:cursor-not-allowed">
+                    Download Modified Image
+                </button>
+
+            </div>
+
+            <!-- 5. Ask Anything View (Chat Workflow) -->
+            <div id="ask-anything-view" class="hidden transition-opacity duration-300 p-4 md:p-8 bg-gray-800 rounded-xl shadow-lg">
+                <h2 class="text-2xl font-semibold text-text-color mb-6 border-b border-gray-700 pb-2">Ask Me Anything (Your AI Assistant P. Jayasree)</h2>
+                
+                <div class="flex flex-col h-[60vh] max-h-[600px] min-h-[400px]">
+                    <!-- Chat History Display -->
+                    <div id="chat-history" class="flex-grow overflow-y-auto p-4 mb-4 bg-gray-900 rounded-lg border border-gray-700 flex flex-col space-y-4">
+                        <!-- Welcome Message -->
+                        <div class="p-3 rounded-xl max-w-[85%] mr-auto bg-gray-700 text-gray-300 shadow-md">
+                            <p class="font-bold mb-1">AI Assistant:</p>
+                            <p>Hello! I Am Your General Knowledge Assistant, Jaya. Ask Me Anything.</p>
+                        </div>
+                    </div>
+
+                    <!-- Loading Indicator -->
+                    <div id="chat-loading-indicator" class="hidden text-center py-2 text-primary">
+                        <svg class="animate-spin h-6 w-6 mx-auto mb-1 text-primary" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
+                            <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
+                            <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
+                        </svg>
+                        <p class="text-sm">Searching and typing...</p>
+                    </div>
+
+                    <!-- Input and Send Button -->
+                    <div class="flex space-x-3 mt-auto">
+                        <textarea id="chat-input" rows="1" placeholder="Type your question here..."
+                            class="flex-grow p-3 bg-gray-700 border border-gray-600 rounded-xl text-gray-100 focus:ring-primary focus:border-primary transition duration-200 resize-none overflow-hidden"
+                            oninput="this.style.height = 'auto'; this.style.height = (this.scrollHeight) + 'px';"
+                            onkeypress="if(event.key === 'Enter' && !event.shiftKey) { generateAnswer(); event.preventDefault(); }"></textarea>
+                        
+                        <button id="chat-send-button" onclick="generateAnswer()"
+                            class="flex-shrink-0 px-6 py-2 font-bold text-md rounded-xl transition duration-300 transform hover:scale-[1.05] shadow-lg shadow-primary/30 
+                               bg-gradient-to-r from-blue-600 to-cyan-500 hover:from-cyan-500 hover:to-blue-600 text-white
+                               flex items-center justify-center">
+                            Send
+                        </button>
+                    </div>
+                </div>
+            </div>
+
+            <!-- 6. AI Headshot Generator View (NEW Content) -->
+            <div id="headshot-generator-view" class="hidden transition-opacity duration-300 p-4 md:p-8 bg-gray-800 rounded-xl shadow-lg">
+                <h2 class="text-2xl font-semibold text-text-color mb-6 border-b border-gray-700 pb-2">AI Headshot Generator</h2>
+
+                <p class="text-gray-400 mb-6">Upload a photo of yourself, and the AI will transform it into a professional, studio-quality business headshot suitable for LinkedIn and company profiles.</p>
+                
+                <!-- Source Image Upload -->
+                <div class="mb-6">
+                    <label class="block text-sm font-medium text-gray-300 mb-2">Upload Source Photo (Mandatory, clear face recommended)</label>
+                    <input type="file" id="headshot-upload-input" accept="image/*" onchange="handleHeadshotUpload(event)"
+                        class="block w-full text-sm text-gray-400 p-3 bg-gray-700 rounded-lg border border-gray-600
+                        file:mr-4 file:py-2 file:px-4
+                        file:rounded-full file:border-0
+                        file:text-sm file:font-semibold
+                        file:bg-indigo-400 file:text-white
+                        hover:file:bg-indigo-300
+                        cursor-pointer"
+                    />
+                </div>
+
+                <!-- Image Preview and Output -->
+                <div class="grid grid-cols-1 lg:grid-cols-2 gap-6 mb-8 lg:items-stretch">
+                    
+                    <!-- LEFT COLUMN: Source Image Preview -->
+                    <div class="flex flex-col h-full">
+                        <h3 class="text-xl font-medium text-gray-300 mb-2">Source Photo</h3>
+                        <div class="p-4 bg-gray-900 border-2 border-dashed border-primary/50 rounded-xl flex-grow flex flex-col justify-center items-center relative shadow-inner shadow-black/30">
+                            <div id="headshot-image-upload-placeholder" class="text-center text-gray-500 text-sm flex-grow flex items-center justify-center absolute inset-0">
+                                <div class="text-center">
+                                    <svg class="w-10 h-10 mx-auto mb-2" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M16 7a4 4 0 11-8 0 4 4 0 018 0zM12 14a7 7 0 00-7 7h14a7 7 0 00-7-7z"></path></svg>
+                                    Upload a photo with a visible face.
+                                </div>
+                            </div>
+                            <div id="headshot-image-preview-container" class="hidden text-center flex-grow flex flex-col justify-center items-center w-full h-full">
+                                <img id="headshot-image-preview" class="max-w-full max-h-full object-contain rounded-lg" alt="Source Photo Preview"/>
+                                <button onclick="resetHeadshotUpload()" class="absolute bottom-2 right-2 text-sm px-2 py-1 bg-red-800/70 text-red-100 rounded-lg hover:bg-red-700 transition">Remove</button>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- RIGHT COLUMN: Generated Image Output -->
+                    <div class="flex flex-col h-full">
+                        <h3 class="text-xl font-medium text-gray-300 mb-2">AI Headshot Output</h3>
+                        <div id="headshot-generated-image-container" class="min-h-[300px] bg-gray-900 border border-primary/30 rounded-xl flex items-center justify-center text-gray-500 text-center p-4 flex-grow">
+                            Your professional headshot will appear here.
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Action Button -->
+                <div class="flex flex-col sm:flex-row justify-center gap-4 mb-6">
+                    <button id="generate-headshot-button" onclick="generateHeadshot()" 
+                        class="px-8 py-4 font-bold text-lg rounded-lg transition duration-300 transform hover:scale-[1.01] shadow-xl shadow-primary/30 
+                               bg-gradient-to-r from-blue-500 to-indigo-500 hover:from-indigo-500 hover:to-blue-500 text-white w-full sm:w-auto
+                               flex items-center justify-center">
+                        Generate Professional Headshot
+                    </button>
+                </div>
+
+                <!-- Loading Indicator -->
+                <div id="headshot-loading-indicator" class="hidden text-center py-6 text-blue-500">
+                    <svg class="animate-spin h-8 w-8 mx-auto mb-2 text-blue-500" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
+                        <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
+                        <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
+                        </svg>
+                    <p>Applying professional studio effects...</p>
+                </div>
+                <!-- Download Button -->
+                <button id="download-headshot-button" onclick="downloadHeadshotImage()" disabled
+                    class="mt-4 px-6 py-3 bg-gray-600 hover:bg-gray-500 text-text-color font-semibold rounded-lg transition duration-200 shadow-md w-full disabled:opacity-50 disabled:cursor-not-allowed">
+                    Download Headshot
+                </button>
+
+            </div>
+
+
+        </div>
+
+    </div>
+
+    <!-- Fixed Bottom Menu (Navigation Bar) --><nav class="fixed bottom-0 left-0 right-0 bg-gray-800 border-t border-gray-700 shadow-2xl z-40">
+        <!-- Using 6 equal columns w-1/6 -->
+        <div class="max-w-7xl mx-auto flex justify-around h-20 items-center">
+            
+            <!-- Nav Item 1: Home Button --><button 
+                id="nav-home"
+                onclick="setActiveWorkflow('Welcome')" 
+                class="nav-item flex flex-col items-center justify-center w-1/6 h-full px-1 text-gray-400 hover:text-text-color transition duration-200 text-xs sm:text-sm rounded-lg"
+            >
+                <svg class="w-6 h-6 mb-1" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M3 12l2-2m0 0l7-7 7 7M5 10v10a1 1 0 001 1h3m10-11l2 2m-2-2v10a1 1 0 01-1 1h-3m-6 0h6a2 2 0 002-2v-4a2 2 0 00-2-2H9a2 2 0 00-2 2v4a2 2 0 002 2z"></path></svg>
+                <span>Home</span>
+            </button>
+
+            <!-- Nav Item 2 (Position 1): Ask Anything --><button 
+                id="nav-ask-anything"
+                onclick="setActiveWorkflow('Ask Anything')" 
+                class="nav-item flex flex-col items-center justify-center w-1/6 h-full px-1 text-gray-400 hover:text-text-color transition duration-200 text-xs sm:text-sm rounded-lg"
+            >
+                <svg class="w-6 h-6 mb-1" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8.228 9c0.549-1.165 2.03-2 3.772-2 1.742 0 3.223 0.835 3.772 2M21 12a9 9 0 11-18 0 9 9 0 0118 0z"></path></svg>
+                <span>Ask Anything</span>
+            </button>
+
+            <!-- Nav Item 3 (Position 2): AI Headshot Generator (NEW) --><button 
+                id="nav-ai-headshot-generator"
+                onclick="setActiveWorkflow('AI Headshot Generator')" 
+                class="nav-item flex flex-col items-center justify-center w-1/6 h-full px-1 text-gray-400 hover:text-text-color transition duration-200 text-xs sm:text-sm rounded-lg"
+            >
+                <svg class="w-6 h-6 mb-1" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M16 7a4 4 0 11-8 0 4 4 0 018 0zM12 14a7 7 0 00-7 7h14a7 7 0 00-7-7z"></path></svg>
+                <span>Headshot AI</span>
+            </button>
+
+
+            <!-- Nav Item 4 (Position 3): Image Prompt Generator --><button 
+                id="nav-image-prompt-generator"
+                onclick="setActiveWorkflow('Image Prompt Generator')" 
+                class="nav-item flex flex-col items-center justify-center w-1/6 h-full px-1 text-gray-400 hover:text-text-color transition duration-200 text-xs sm:text-sm rounded-lg"
+            >
+                <svg class="w-6 h-6 mb-1" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9.663 17h4.673M12 3v1m6 1.732l-1 1m-4.5 9h-2M9 12H5a2 2 0 00-2 2v4a2 2 0 002 2h14a2 2 0 002-2v-4a2 2 0 00-2-2h-4.5"></path></svg>
+                <span>Prompt Gen</span>
+            </button>
+
+            <!-- Nav Item 5 (Position 4): Text to Image --><button 
+                id="nav-text-to-photo"
+                onclick="setActiveWorkflow('Text to Image')" 
+                class="nav-item flex flex-col items-center justify-center w-1/6 h-full px-1 text-gray-400 hover:text-text-color transition duration-200 text-xs sm:text-sm rounded-lg"
+            >
+                <svg class="w-6 h-6 mb-1" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16l4.586-4.586a2 2 0 012.828 0L16 16m-2-2l1.586-1.586a2 2 0 012.828 0L20 14m-12 5h12a2 2 0 002-2V7a2 2 0 00-2-2H6a2 2 0 00-2 2v10a2 2 0 002 2z"></path></svg>
+                <span>Text to Image</span>
+            </button>
+
+            <!-- Nav Item 6 (Position 5): Image To Image --><button 
+                id="nav-image-to-image"
+                onclick="setActiveWorkflow('Image To Image')" 
+                class="nav-item flex flex-col items-center justify-center w-1/6 h-full px-1 text-gray-400 hover:text-text-color transition duration-200 text-xs sm:text-sm rounded-lg"
+            >
+                <svg class="w-6 h-6 mb-1" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"></path></svg>
+                <span>Image To Image</span>
+            </button>
+        </div>
+    </nav>
+</body>
+</html>
+fa
